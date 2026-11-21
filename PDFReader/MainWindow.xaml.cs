@@ -37,6 +37,7 @@ public partial class MainWindow : Window
         "PDFReader", "window-settings.json");
     private readonly DispatcherTimer _resizeTimer;
     private readonly List<BitmapSource?> _displayedPages = [];
+    private readonly List<int> _pageRenderVersions = [];
     private readonly List<PageTextData?> _pageText = [];
     private readonly List<Image> _pageImages = [];
     private readonly List<Canvas> _selectionLayers = [];
@@ -71,6 +72,12 @@ public partial class MainWindow : Window
     private WindowState _fullscreenRestoreState;
     private readonly Dictionary<string, int> _lastPages = new(StringComparer.OrdinalIgnoreCase);
     private bool _rememberLastPage;
+    private ReadingAnchor? _resizeAnchor;
+    private bool _restoringLayoutAnchor;
+    private bool _isOpeningDocument;
+    private int _renderPixelWidth;
+    private int _textLoadOpenVersion;
+    private readonly HashSet<(int Version, int Page)> _renderingPages = [];
 
     public MainWindow(string? startupPath = null)
     {
@@ -81,7 +88,10 @@ public partial class MainWindow : Window
         _resizeTimer.Tick += async (_, _) =>
         {
             _resizeTimer.Stop();
-            await RenderDocumentAsync(showLoading: false);
+            var anchor = _resizeAnchor ?? CaptureTopAnchor();
+            await RenderDocumentAsync(showLoading: false, anchor);
+            RestoreTopAnchor(anchor);
+            _resizeAnchor = null;
         };
         if (!string.IsNullOrWhiteSpace(startupPath))
         {
@@ -112,6 +122,7 @@ public partial class MainWindow : Window
 
         RememberCurrentPage();
         var requestVersion = ++_openRequestVersion;
+        _isOpeningDocument = true;
         var fullPath = Path.GetFullPath(path);
         var rememberedPage = _rememberLastPage ? _lastPages.GetValueOrDefault(fullPath, 1) : 1;
         _isInternetDocument = IsInternetOrigin(fullPath);
@@ -138,9 +149,10 @@ public partial class MainWindow : Window
         {
             var documentInfo = await Task.Run(() =>
             {
-                using var document = OpenPdfPig(fullPath, password);
-                var firstPage = document.GetPage(1);
-                return (Count: document.NumberOfPages, AspectRatio: (double)firstPage.Width / (double)firstPage.Height);
+                using var stream = File.OpenRead(fullPath);
+                var pageSizes = Conversion.GetPageSizes(stream, leaveOpen: false, password: password).ToArray();
+                if (pageSizes.Length == 0) throw new InvalidDataException("El PDF no contiene páginas.");
+                return (Count: pageSizes.Length, AspectRatio: (double)pageSizes[0].Width / pageSizes[0].Height);
             });
             if (requestVersion != _openRequestVersion || !string.Equals(_currentPath, fullPath, StringComparison.OrdinalIgnoreCase)) return;
             _totalPages = Math.Max(1, documentInfo.Count);
@@ -152,7 +164,8 @@ public partial class MainWindow : Window
             await RenderDocumentAsync();
             AddRecentFile(fullPath);
         }
-        catch (PdfDocumentEncryptedException)
+        catch (Exception exception) when (exception is PdfDocumentEncryptedException
+                                          or PDFtoImage.Exceptions.PdfPasswordProtectedException)
         {
             if (requestVersion != _openRequestVersion) return;
             LoadingOverlay.Visibility = Visibility.Collapsed;
@@ -169,6 +182,24 @@ public partial class MainWindow : Window
             if (requestVersion == _openRequestVersion)
                 ShowReaderError("No se pudo leer el documento", "Comprueba que el archivo PDF no esté dañado o protegido.");
         }
+        finally
+        {
+            if (requestVersion == _openRequestVersion) _isOpeningDocument = false;
+        }
+    }
+
+    internal bool TryOpenExternalPdf(string path)
+    {
+        if (_currentPath is not null || !IsPdf(path)) return false;
+
+        OpenPdf(path);
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        if (!IsVisible) Show();
+        Activate();
+        Topmost = true;
+        Topmost = false;
+        Focus();
+        return true;
     }
 
     private static PdfDocument OpenPdfPig(string path, string? password) => string.IsNullOrEmpty(password)
@@ -254,7 +285,7 @@ public partial class MainWindow : Window
         UpdatePageControls();
     }
 
-    private async Task RenderDocumentAsync(bool showLoading = true)
+    private async Task RenderDocumentAsync(bool showLoading = true, ReadingAnchor? readingAnchor = null)
     {
         if (_currentPath is null || _totalPages < 1 || !File.Exists(_currentPath)) return;
 
@@ -263,30 +294,26 @@ public partial class MainWindow : Window
         var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         var availableWidth = DocumentViewport.ViewportWidth > 0 ? DocumentViewport.ViewportWidth : ActualWidth;
         var pixelWidth = Math.Clamp((int)Math.Ceiling(Math.Max(MinWidth, availableWidth) * _zoomFactor * dpi), 360, 4000);
+        _renderPixelWidth = pixelWidth;
         if (showLoading) LoadingOverlay.Visibility = Visibility.Visible;
 
         try
         {
             EnsurePageSurfaces();
             var firstIndex = Math.Clamp(_currentPage - 1, 0, _totalPages - 1);
-            // Position the lightweight page surfaces before revealing any bitmap.
-            // This prevents page 1 from flashing while the remembered page renders.
             PagesPanel.UpdateLayout();
-            ScrollToPage(firstIndex + 1);
-            if (!await RenderPageImageAsync(path, firstIndex, pixelWidth, requestVersion)) return;
+            if (readingAnchor is { } anchor) RestoreTopAnchor(anchor);
+            else ScrollToPage(firstIndex + 1);
+            if (!await RenderPageIfNeededAsync(path, firstIndex, pixelWidth, requestVersion)) return;
+            if (readingAnchor is { } renderedAnchor) RestoreTopAnchor(renderedAnchor);
             _currentPage = firstIndex + 1;
             LoadingOverlay.Visibility = Visibility.Collapsed;
             EmptyState.Visibility = Visibility.Collapsed;
             UpdateReadingStatus();
             UpdatePageControls();
 
-            await LoadPageTextAsync(path, firstIndex, requestVersion);
-            for (var pageIndex = 0; pageIndex < _totalPages; pageIndex++)
-            {
-                if (pageIndex == firstIndex) continue;
-                if (!await RenderPageImageAsync(path, pageIndex, pixelWidth, requestVersion)) return;
-                await LoadPageTextAsync(path, pageIndex, requestVersion);
-            }
+            _ = LoadDocumentTextInBackgroundAsync(path, _documentPassword, _openRequestVersion);
+            _ = EnsurePageNeighborhoodAsync(firstIndex, requestVersion);
         }
         catch (Exception exception)
         {
@@ -304,6 +331,7 @@ public partial class MainWindow : Window
         if (PagesPanel.Children.Count == _totalPages && _pageImages.Count == _totalPages) return;
         PagesPanel.Children.Clear();
         _displayedPages.Clear();
+        _pageRenderVersions.Clear();
         _pageText.Clear();
         _pageImages.Clear();
         _selectionLayers.Clear();
@@ -317,14 +345,57 @@ public partial class MainWindow : Window
             var selectionLayer = new Canvas { Background = Brushes.Transparent };
             var initialRatio = _rotation % 2 == 0 ? _pageAspectRatio : 1 / _pageAspectRatio;
             var surface = new Grid { Width = width, Height = width / initialRatio,
-                Background = Brushes.Transparent, Margin = new Thickness(0, 0, 0, 2) };
+                Background = Brushes.Transparent,
+                // Preserve the original 2-DIP page spacing; only its visual color changes.
+                Margin = index < _totalPages - 1 ? new Thickness(0, 0, 0, 2) : new Thickness(0) };
             surface.Children.Add(pageImage);
             surface.Children.Add(selectionLayer);
+            if (index < _totalPages - 1)
+            {
+                var separator = new Rectangle
+                {
+                    Height = 2,
+                    VerticalAlignment = VerticalAlignment.Bottom,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    IsHitTestVisible = false
+                };
+                separator.SetResourceReference(Rectangle.FillProperty, "WpfUi.BorderStrong");
+                Panel.SetZIndex(separator, 2);
+                surface.Children.Add(separator);
+            }
             _displayedPages.Add(null);
+            _pageRenderVersions.Add(0);
             _pageText.Add(null);
             _pageImages.Add(pageImage);
             _selectionLayers.Add(selectionLayer);
             PagesPanel.Children.Add(surface);
+        }
+    }
+
+    private async Task<bool> RenderPageIfNeededAsync(string path, int pageIndex, int pixelWidth, int requestVersion)
+    {
+        if (pageIndex < 0 || pageIndex >= _totalPages || requestVersion != _renderRequestVersion) return false;
+        if (_pageRenderVersions.ElementAtOrDefault(pageIndex) == requestVersion) return true;
+        var key = (requestVersion, pageIndex);
+        if (!_renderingPages.Add(key)) return true;
+        try
+        {
+            return await RenderPageImageAsync(path, pageIndex, pixelWidth, requestVersion);
+        }
+        finally
+        {
+            _renderingPages.Remove(key);
+        }
+    }
+
+    private async Task EnsurePageNeighborhoodAsync(int centerIndex, int requestVersion)
+    {
+        if (_currentPath is not { } path || requestVersion != _renderRequestVersion) return;
+        var pages = new[] { centerIndex, centerIndex + 1, centerIndex - 1, centerIndex + 2, centerIndex - 2 };
+        foreach (var pageIndex in pages.Distinct())
+        {
+            if (pageIndex < 0 || pageIndex >= _totalPages || requestVersion != _renderRequestVersion) continue;
+            if (!await RenderPageIfNeededAsync(path, pageIndex, _renderPixelWidth, requestVersion)) return;
         }
     }
 
@@ -342,10 +413,32 @@ public partial class MainWindow : Window
         });
         if (requestVersion != _renderRequestVersion || !string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase)) return false;
         _displayedPages[pageIndex] = displayed;
+        _pageRenderVersions[pageIndex] = requestVersion;
         _pageImages[pageIndex].Source = displayed;
         if (PagesPanel.Children[pageIndex] is Grid surface)
-            surface.Height = surface.Width * displayed.PixelHeight / displayed.PixelWidth;
-        if (pageIndex == _currentPage - 1) _displayedPage = displayed;
+        {
+            var anchor = CaptureTopAnchor();
+            var newHeight = surface.Width * displayed.PixelHeight / displayed.PixelWidth;
+            if (Math.Abs(surface.Height - newHeight) >= 0.1)
+            {
+                _restoringLayoutAnchor = true;
+                try
+                {
+                    surface.Height = newHeight;
+                    PagesPanel.UpdateLayout();
+                    RestoreTopAnchor(anchor);
+                }
+                finally
+                {
+                    _restoringLayoutAnchor = false;
+                }
+            }
+        }
+        if (pageIndex == _currentPage - 1)
+        {
+            _displayedPage = displayed;
+            UpdatePageControls();
+        }
         return true;
     }
 
@@ -371,6 +464,36 @@ public partial class MainWindow : Window
         _pageText[pageIndex] = textData;
         if (FindPanel.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(FindTextBox.Text))
             RefreshFindResults();
+    }
+
+    private async Task LoadDocumentTextInBackgroundAsync(string path, string? password, int openVersion)
+    {
+        if (_textLoadOpenVersion == openVersion) return;
+        _textLoadOpenVersion = openVersion;
+        try
+        {
+            await Task.Delay(350);
+            var pages = await Task.Run(() =>
+            {
+                using var document = OpenPdfPig(path, password);
+                var result = new PageTextData[document.NumberOfPages];
+                for (var index = 0; index < result.Length; index++)
+                {
+                    var page = document.GetPage(index + 1);
+                    var words = RepairFragmentedWords(page.GetWords().Select(word => new TextWord(word.Text,
+                        word.BoundingBox.Left, word.BoundingBox.Bottom, word.BoundingBox.Width, word.BoundingBox.Height)));
+                    result[index] = new PageTextData((double)page.Width, (double)page.Height, words);
+                }
+                return result;
+            });
+            if (openVersion != _openRequestVersion || !string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase)) return;
+            for (var index = 0; index < pages.Length && index < _pageText.Count; index++) _pageText[index] = pages[index];
+            if (FindPanel.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(FindTextBox.Text)) RefreshFindResults();
+        }
+        catch
+        {
+            // Rendering remains available even if text extraction fails for a malformed PDF.
+        }
     }
 
     internal static IReadOnlyList<TextWord> RepairFragmentedWords(IEnumerable<TextWord> source)
@@ -491,10 +614,19 @@ public partial class MainWindow : Window
 
     private void DocumentViewport_SizeChanged(object sender, SizeChangedEventArgs e)
     {
+        var widthChanged = Math.Abs(e.NewSize.Width - e.PreviousSize.Width) >= 1;
+        if (widthChanged && PagesPanel.Children.Count > 0)
+            _resizeAnchor ??= CaptureTopAnchor();
         UpdateDisplayedPageWidths(Math.Max(1, e.NewSize.Width) * _zoomFactor);
+        PagesPanel.UpdateLayout();
+        if (_resizeAnchor is { } immediateAnchor) RestoreTopAnchor(immediateAnchor);
         Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
-            UpdateDisplayedPageWidths(Math.Max(1, DocumentViewport.ViewportWidth) * _zoomFactor));
-        if (_currentPath is null || Math.Abs(e.NewSize.Width - e.PreviousSize.Width) < 12) return;
+        {
+            UpdateDisplayedPageWidths(Math.Max(1, DocumentViewport.ViewportWidth) * _zoomFactor);
+            PagesPanel.UpdateLayout();
+            if (_resizeAnchor is { } renderAnchor) RestoreTopAnchor(renderAnchor);
+        });
+        if (_currentPath is null || _isOpeningDocument || Math.Abs(e.NewSize.Width - e.PreviousSize.Width) < 12) return;
         _resizeTimer.Stop();
         _resizeTimer.Start();
     }
@@ -516,14 +648,17 @@ public partial class MainWindow : Window
 
     private void DocumentViewport_ScrollChanged(object sender, System.Windows.Controls.ScrollChangedEventArgs e)
     {
-        if (PagesPanel.Children.Count == 0) return;
+        if (_restoringLayoutAnchor || PagesPanel.Children.Count == 0) return;
         var visiblePage = GetVisiblePage();
-        if (_currentPage == visiblePage) return;
-        _currentPage = visiblePage;
-        RememberCurrentPage();
-        _displayedPage = _displayedPages.ElementAtOrDefault(_currentPage - 1);
-        UpdateReadingStatus();
-        UpdatePageControls();
+        if (_currentPage != visiblePage)
+        {
+            _currentPage = visiblePage;
+            RememberCurrentPage();
+            _displayedPage = _displayedPages.ElementAtOrDefault(_currentPage - 1);
+            UpdateReadingStatus();
+            UpdatePageControls();
+        }
+        _ = EnsurePageNeighborhoodAsync(visiblePage - 1, _renderRequestVersion);
     }
 
     private int GetVisiblePage()
@@ -541,6 +676,36 @@ public partial class MainWindow : Window
             visiblePage = index + 1;
         }
         return visiblePage;
+    }
+
+    private ReadingAnchor CaptureTopAnchor()
+    {
+        if (PagesPanel.Children.Count == 0) return new ReadingAnchor(0, 0);
+        var offset = DocumentViewport.VerticalOffset;
+        double top = 0;
+        for (var index = 0; index < PagesPanel.Children.Count; index++)
+        {
+            if (PagesPanel.Children[index] is not FrameworkElement page) continue;
+            var pageHeight = Math.Max(1, page.ActualHeight);
+            var extent = pageHeight + page.Margin.Top + page.Margin.Bottom;
+            if (offset < top + extent)
+                return new ReadingAnchor(index, Math.Clamp((offset - top) / pageHeight, 0, 1));
+            top += extent;
+        }
+        return new ReadingAnchor(PagesPanel.Children.Count - 1, 1);
+    }
+
+    private void RestoreTopAnchor(ReadingAnchor anchor)
+    {
+        if (PagesPanel.Children.Count == 0) return;
+        var pageIndex = Math.Clamp(anchor.PageIndex, 0, PagesPanel.Children.Count - 1);
+        double top = 0;
+        for (var index = 0; index < pageIndex; index++)
+            if (PagesPanel.Children[index] is FrameworkElement preceding)
+                top += preceding.ActualHeight + preceding.Margin.Top + preceding.Margin.Bottom;
+        if (PagesPanel.Children[pageIndex] is FrameworkElement page)
+            top += Math.Clamp(anchor.Fraction, 0, 1) * Math.Max(1, page.ActualHeight);
+        DocumentViewport.ScrollToVerticalOffset(top);
     }
 
     private void ScrollToPage(int pageNumber)
@@ -941,6 +1106,10 @@ public partial class MainWindow : Window
 
     private void ShowEmptyReader()
     {
+        var closingPath = _currentPath;
+        RememberCurrentPage();
+        ++_openRequestVersion;
+        ++_renderRequestVersion;
         _currentPath = null;
         _currentPage = 0;
         _totalPages = 0;
@@ -950,6 +1119,9 @@ public partial class MainWindow : Window
         _isInternetDocument = false;
         PagesPanel.Children.Clear();
         _displayedPages.Clear();
+        _pageText.Clear();
+        _pageImages.Clear();
+        _selectionLayers.Clear();
         DocumentTitle.Text = "Lector PDF";
         Title = "Lector PDF";
         EmptyStateTitle.Text = "Abre un documento PDF";
@@ -957,6 +1129,11 @@ public partial class MainWindow : Window
         EmptyStateAction.Content = "Seleccionar un PDF";
         EmptyState.Visibility = Visibility.Visible;
         LoadingOverlay.Visibility = Visibility.Collapsed;
+        StatusText.Text = "Listo";
+        if (closingPath is not null && File.Exists(closingPath))
+            AddRecentFile(closingPath);
+        else
+            RebuildRecentFilesMenu();
         UpdatePageControls();
     }
 
@@ -986,7 +1163,9 @@ public partial class MainWindow : Window
     private void RebuildRecentFilesMenu()
     {
         RecentFilesMenu.Items.Clear();
-        foreach (var path in _recentFiles.Where(File.Exists))
+        RecentFilesPanel.Children.Clear();
+        var validPaths = _recentFiles.Where(File.Exists).ToArray();
+        foreach (var path in validPaths)
         {
             var item = new MenuItem { Header = Path.GetFileName(path), ToolTip = path, Tag = path };
             item.Click += (_, _) => OpenPdf((string)item.Tag);
@@ -1001,6 +1180,49 @@ public partial class MainWindow : Window
             clear.Click += (_, _) => { _recentFiles.Clear(); RebuildRecentFilesMenu(); };
             RecentFilesMenu.Items.Add(clear);
         }
+
+        foreach (var path in validPaths.Take(5))
+        {
+            var labels = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left };
+            labels.Children.Add(new TextBlock
+            {
+                Text = Path.GetFileName(path),
+                FontSize = 12,
+                TextAlignment = TextAlignment.Left,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            var location = new TextBlock
+            {
+                Text = Path.GetDirectoryName(path) ?? path,
+                FontSize = 10,
+                Margin = new Thickness(0, 2, 0, 0),
+                TextAlignment = TextAlignment.Left,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            location.SetResourceReference(TextBlock.ForegroundProperty, "WpfUi.TextMuted");
+            labels.Children.Add(location);
+
+            var recentButton = new Button
+            {
+                Style = (Style)FindResource("RecentFileButtonStyle"),
+                Content = labels,
+                Tag = path,
+                ToolTip = path,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(8, 5, 8, 5),
+                MinHeight = 42,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left
+            };
+            System.Windows.Automation.AutomationProperties.SetName(recentButton,
+                $"Abrir recientemente: {Path.GetFileName(path)}");
+            recentButton.Click += (_, _) => OpenPdf((string)recentButton.Tag);
+            RecentFilesPanel.Children.Add(recentButton);
+        }
+        RecentFilesSection.Visibility = RecentFilesPanel.Children.Count > 0
+            ? Visibility.Visible
+            : Visibility.Collapsed;
     }
 
     private string? PromptForPassword(string fileName)
@@ -1123,16 +1345,28 @@ public partial class MainWindow : Window
         }
     }
 
-    private void PrintMenuItem_Click(object sender, RoutedEventArgs e)
+    private async void PrintMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        var pages = _displayedPages.Where(item => item is not null).Cast<BitmapSource>().ToList();
-        if (pages.Count == 0) return;
-        if (pages.Count != _totalPages)
+        if (_currentPath is null || _totalPages == 0) return;
+        var path = _currentPath;
+        var requestVersion = _renderRequestVersion;
+        if (_displayedPages.Any(item => item is null))
         {
-            ReaderDialog.Show(this, "Espera a que terminen de cargarse todas las páginas antes de imprimir.",
-                "Documento cargando");
-            return;
+            LoadingOverlay.Visibility = Visibility.Visible;
+            StatusText.Text = "Preparando páginas para imprimir…";
+            try
+            {
+                for (var pageIndex = 0; pageIndex < _totalPages; pageIndex++)
+                    if (!await RenderPageIfNeededAsync(path, pageIndex, _renderPixelWidth, requestVersion)) return;
+            }
+            finally
+            {
+                LoadingOverlay.Visibility = Visibility.Collapsed;
+                UpdateReadingStatus();
+            }
         }
+        var pages = _displayedPages.Where(item => item is not null).Cast<BitmapSource>().ToList();
+        if (pages.Count != _totalPages) return;
         var dialog = new PrintDialog();
         if (dialog.ShowDialog() != true) return;
         var document = new FixedDocument();
@@ -1244,6 +1478,7 @@ public partial class MainWindow : Window
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (_isFullscreen && e.Key == Key.Escape) { ExitFullscreen(); e.Handled = true; }
+        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.W) { CloseDocumentOrWindow(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.C && _selectionPage >= 0) { CopySelectedText(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.N) { LaunchNewInstance(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.O) { OpenButton_Click(this, new RoutedEventArgs()); e.Handled = true; }
@@ -1285,7 +1520,7 @@ public partial class MainWindow : Window
     }
 
     private void ShortcutsMenuItem_Click(object sender, RoutedEventArgs e) => ReaderDialog.Show(this,
-        "Ctrl+N       Nueva ventana\nCtrl+O       Abrir un PDF\nCtrl+S       Guardar PDF de Internet en Documentos\nCtrl+Shift+S Guardar una copia\nCtrl+F       Buscar texto\nCtrl+P       Imprimir\nCtrl++/-     Zoom\nCtrl+0       Ajustar al ancho\nCtrl+RePág   PDF anterior\nCtrl+AvPág   PDF siguiente\nRePág/AvPág  Página anterior/siguiente (configurable)\nCtrl+rueda   Zoom",
+        "Ctrl+N       Nueva ventana\nCtrl+W       Cerrar ventana\nCtrl+O       Abrir un PDF\nCtrl+S       Guardar PDF de Internet en Documentos\nCtrl+Shift+S Guardar una copia\nCtrl+F       Buscar texto\nCtrl+P       Imprimir\nCtrl++/-     Zoom\nCtrl+0       Ajustar al ancho\nCtrl+RePág   PDF anterior\nCtrl+AvPág   PDF siguiente\nRePág/AvPág  Página anterior/siguiente (configurable)\nCtrl+rueda   Zoom",
         "Atajos de teclado");
 
     private void TitleRegion_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -1303,7 +1538,28 @@ public partial class MainWindow : Window
     private void MinimizeButton_Click(object sender, RoutedEventArgs e) => SystemCommands.MinimizeWindow(this);
     private void MaximizeRestoreButton_Click(object sender, RoutedEventArgs e) => ToggleMaximizeRestore();
     private void CloseButton_Click(object sender, RoutedEventArgs e) => SystemCommands.CloseWindow(this);
-    private void ExitMenuItem_Click(object sender, RoutedEventArgs e) => Close();
+    private void CloseDocumentMenuItem_Click(object sender, RoutedEventArgs e) => CloseDocumentOrWindow();
+
+    private void CloseDocumentOrWindow()
+    {
+        var processName = Process.GetCurrentProcess().ProcessName;
+        var instances = Process.GetProcessesByName(processName);
+        try
+        {
+            if (instances.Length > 1)
+            {
+                Close();
+                return;
+            }
+        }
+        finally
+        {
+            foreach (var instance in instances) instance.Dispose();
+        }
+
+        if (_currentPath is not null) ShowEmptyReader();
+        else StatusText.Text = "Listo";
+    }
     private void ToggleMaximizeRestore() => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
 
     private void ToggleFullscreen()
@@ -1428,3 +1684,4 @@ public sealed record WindowSettings(double Width, bool? ShowVerticalScrollBar = 
     IReadOnlyDictionary<string, int>? LastPages = null, bool RememberLastPage = false);
 public sealed record TextWord(string Text, double Left, double Bottom, double Width, double Height);
 public sealed record PageTextData(double Width, double Height, IReadOnlyList<TextWord> Words);
+public readonly record struct ReadingAnchor(int PageIndex, double Fraction);
