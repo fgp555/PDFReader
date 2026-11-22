@@ -272,19 +272,29 @@
                     </Button>
                 </StackPanel>
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                    <TextBlock x:Name="StatusText" Text="Listo" FontSize="11" MinWidth="78" Margin="4,0,2,0"
-                               Style="{StaticResource WpfUi.SecondaryText}" VerticalAlignment="Center"
-                               AutomationProperties.LiveSetting="Polite" />
+                    <Grid MinWidth="92" Margin="4,0,2,0" VerticalAlignment="Center">
+                        <TextBlock x:Name="StatusText" Text="Listo" FontSize="11"
+                                   Style="{StaticResource WpfUi.SecondaryText}" VerticalAlignment="Center"
+                                   MouseLeftButtonDown="StatusText_MouseLeftButtonDown"
+                                   AutomationProperties.LiveSetting="Polite" />
+                        <StackPanel x:Name="PageEditPanel" Orientation="Horizontal" Visibility="Collapsed"
+                                    VerticalAlignment="Center">
+                            <TextBlock Text="Página" FontSize="11" VerticalAlignment="Center"
+                                       Style="{StaticResource WpfUi.SecondaryText}" />
+                            <TextBox x:Name="PageNumberBox" Style="{StaticResource WpfUi.FooterPageNumberBox}"
+                                     Text="—" IsEnabled="False" Margin="3,0"
+                                     PreviewKeyDown="PageNumberBox_PreviewKeyDown"
+                                     LostKeyboardFocus="PageNumberBox_LostKeyboardFocus"
+                                     AutomationProperties.Name="Número de página" />
+                            <TextBlock x:Name="PageCountText" Text="de —" FontSize="11"
+                                       Style="{StaticResource WpfUi.MutedText}" VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Grid>
                     <Button x:Name="PreviousPageButton" Style="{StaticResource WpfUi.FooterIconButton}"
                             IsEnabled="False" Click="PreviousPageButton_Click" AutomationProperties.Name="Página anterior"
                             ToolTip="Página anterior (Page Up)">
                         <TextBlock Style="{StaticResource WpfUi.Icon}" Text="&#xE76B;" />
                     </Button>
-                    <TextBox x:Name="PageNumberBox" Style="{StaticResource WpfUi.FooterPageNumberBox}" Text="—" IsEnabled="False"
-                             PreviewKeyDown="PageNumberBox_PreviewKeyDown" LostKeyboardFocus="PageNumberBox_LostKeyboardFocus"
-                             AutomationProperties.Name="Número de página" Visibility="Collapsed" />
-                    <TextBlock x:Name="PageCountText" Text="/ —" Style="{StaticResource WpfUi.MutedText}"
-                               VerticalAlignment="Center" Margin="3,0" MinWidth="24" Visibility="Collapsed" />
                     <Button x:Name="NextPageButton" Style="{StaticResource WpfUi.FooterIconButton}"
                             IsEnabled="False" Click="NextPageButton_Click" AutomationProperties.Name="Página siguiente"
                             ToolTip="Página siguiente (Page Down)">

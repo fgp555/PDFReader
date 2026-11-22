@@ -4,13 +4,11 @@ namespace PDFReader;
 
 public partial class SettingsDialog : Window
 {
-    public bool PageKeysNavigatePdfs => PageKeysCheckBox.IsChecked == true;
     public bool RememberLastPage => RememberLastPageCheckBox.IsChecked == true;
 
-    public SettingsDialog(bool pageKeysNavigatePdfs, bool rememberLastPage)
+    public SettingsDialog(bool rememberLastPage)
     {
         InitializeComponent();
-        PageKeysCheckBox.IsChecked = pageKeysNavigatePdfs;
         RememberLastPageCheckBox.IsChecked = rememberLastPage;
     }
 

@@ -66,7 +66,6 @@ public partial class MainWindow : Window
     private int _findResultIndex = -1;
     private IReadOnlyList<string> _folderPdfs = [];
     private int _folderPdfIndex = -1;
-    private bool _pageKeysNavigatePdfs;
     private bool _isFullscreen;
     private Rect _fullscreenRestoreBounds;
     private WindowState _fullscreenRestoreState;
@@ -223,23 +222,39 @@ public partial class MainWindow : Window
     private void PreviousPageButton_Click(object sender, RoutedEventArgs e) => NavigateToPage(_currentPage - 1);
     private void NextPageButton_Click(object sender, RoutedEventArgs e) => NavigateToPage(_currentPage + 1);
 
+    private void StatusText_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_totalPages < 1 || StatusText.Text != $"Página {_currentPage} de {_totalPages}") return;
+        PageNumberBox.Text = _currentPage.ToString();
+        StatusText.Visibility = Visibility.Collapsed;
+        PageEditPanel.Visibility = Visibility.Visible;
+        PageNumberBox.Focus();
+        PageNumberBox.SelectAll();
+        e.Handled = true;
+    }
+
     private void PageNumberBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Enter)
         {
             CommitTypedPage();
-            Keyboard.ClearFocus();
+            EndPageNumberEditing();
             e.Handled = true;
         }
         else if (e.Key == Key.Escape)
         {
             PageNumberBox.Text = _currentPage > 0 ? _currentPage.ToString() : "—";
-            Keyboard.ClearFocus();
+            EndPageNumberEditing();
             e.Handled = true;
         }
     }
 
-    private void PageNumberBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => CommitTypedPage();
+    private void PageNumberBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (PageEditPanel.Visibility != Visibility.Visible) return;
+        CommitTypedPage();
+        EndPageNumberEditing(clearFocus: false);
+    }
 
     private void CommitTypedPage()
     {
@@ -247,12 +262,20 @@ public partial class MainWindow : Window
         else PageNumberBox.Text = _currentPage > 0 ? _currentPage.ToString() : "—";
     }
 
+    private void EndPageNumberEditing(bool clearFocus = true)
+    {
+        PageEditPanel.Visibility = Visibility.Collapsed;
+        StatusText.Visibility = Visibility.Visible;
+        UpdateReadingStatus();
+        if (clearFocus) Keyboard.ClearFocus();
+    }
+
     private void UpdatePageControls()
     {
         var ready = _totalPages > 0;
         PageNumberBox.IsEnabled = ready;
-        PageNumberBox.Text = ready ? _currentPage.ToString() : "—";
-        PageCountText.Text = ready ? $"/ {_totalPages}" : "/ —";
+        if (!PageNumberBox.IsKeyboardFocused) PageNumberBox.Text = ready ? _currentPage.ToString() : "—";
+        PageCountText.Text = ready ? $"de {_totalPages}" : "de —";
         PreviousPageButton.IsEnabled = ready && _currentPage > 1;
         NextPageButton.IsEnabled = ready && _currentPage < _totalPages;
         PreviousPdfButton.IsEnabled = ready && _folderPdfIndex > 0;
@@ -599,10 +622,12 @@ public partial class MainWindow : Window
 
     private async void DocumentThemeButton_Click(object sender, RoutedEventArgs e)
     {
+        var readingAnchor = CaptureTopAnchor();
         _isDocumentDark = !_isDocumentDark;
         DocumentThemeGlyph.Text = _isDocumentDark ? "\uE706" : "\uE708";
         DocumentThemeButton.ToolTip = _isDocumentDark ? "Mostrar documento claro" : "Mostrar documento oscuro";
-        await RenderDocumentAsync(showLoading: false);
+        await RenderDocumentAsync(showLoading: false, readingAnchor);
+        RestoreTopAnchor(readingAnchor);
     }
 
     private void CopyPageButton_Click(object sender, RoutedEventArgs e)
@@ -908,7 +933,6 @@ public partial class MainWindow : Window
             if (settings is not null)
             {
                 _showVerticalScrollBar = settings.ShowVerticalScrollBar ?? true;
-                _pageKeysNavigatePdfs = settings.PageKeysNavigatePdfs;
                 _rememberLastPage = settings.RememberLastPage;
                 if (settings.LastPages is not null)
                     foreach (var item in settings.LastPages)
@@ -981,7 +1005,7 @@ public partial class MainWindow : Window
                 : WindowState == WindowState.Maximized;
             var settings = new WindowSettings(Math.Max(MinWidth, bounds.Width), _showVerticalScrollBar,
                 Math.Max(MinHeight, bounds.Height), bounds.Left, bounds.Top,
-                wasMaximized, _recentFiles, _pageKeysNavigatePdfs,
+                wasMaximized, _recentFiles,
                 _lastPages.TakeLast(100).ToDictionary(item => item.Key, item => item.Value,
                     StringComparer.OrdinalIgnoreCase), _rememberLastPage);
             File.WriteAllText(_settingsPath, JsonSerializer.Serialize(settings));
@@ -1477,6 +1501,7 @@ public partial class MainWindow : Window
 
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        var documentKeysAvailable = _totalPages > 0 && Keyboard.FocusedElement is not TextBoxBase;
         if (_isFullscreen && e.Key == Key.Escape) { ExitFullscreen(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.W) { CloseDocumentOrWindow(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.C && _selectionPage >= 0) { CopySelectedText(); e.Handled = true; }
@@ -1489,29 +1514,30 @@ public partial class MainWindow : Window
         else if (Keyboard.Modifiers == ModifierKeys.Control && (e.Key == Key.Add || e.Key == Key.OemPlus)) { ChangeZoom(0.1); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && (e.Key == Key.Subtract || e.Key == Key.OemMinus)) { ChangeZoom(-0.1); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && (e.Key == Key.D0 || e.Key == Key.NumPad0)) { SetZoom(1); e.Handled = true; }
-        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.PageUp && PreviousPdfButton.IsEnabled) { NavigatePdf(-1); e.Handled = true; }
-        else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.PageDown && NextPdfButton.IsEnabled) { NavigatePdf(1); e.Handled = true; }
-        else if (Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.PageUp)
+        else if (documentKeysAvailable && Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.PageUp)
         {
-            if (_pageKeysNavigatePdfs && PreviousPdfButton.IsEnabled) NavigatePdf(-1);
-            else if (!_pageKeysNavigatePdfs && PreviousPageButton.IsEnabled) NavigateToPage(_currentPage - 1);
-            else return;
+            if (PreviousPdfButton.IsEnabled) NavigatePdf(-1);
             e.Handled = true;
         }
-        else if (Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.PageDown)
+        else if (documentKeysAvailable && Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.PageDown)
         {
-            if (_pageKeysNavigatePdfs && NextPdfButton.IsEnabled) NavigatePdf(1);
-            else if (!_pageKeysNavigatePdfs && NextPageButton.IsEnabled) NavigateToPage(_currentPage + 1);
-            else return;
+            if (NextPdfButton.IsEnabled) NavigatePdf(1);
             e.Handled = true;
         }
+        else if (documentKeysAvailable && Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.PageUp)
+        { NavigateToPage(_currentPage - 1); e.Handled = true; }
+        else if (documentKeysAvailable && Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.PageDown)
+        { NavigateToPage(_currentPage + 1); e.Handled = true; }
+        else if (documentKeysAvailable && Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.Home)
+        { NavigateToPage(1); e.Handled = true; }
+        else if (documentKeysAvailable && Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.End)
+        { NavigateToPage(_totalPages); e.Handled = true; }
     }
 
     private void SettingsMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new SettingsDialog(_pageKeysNavigatePdfs, _rememberLastPage) { Owner = this };
+        var dialog = new SettingsDialog(_rememberLastPage) { Owner = this };
         if (dialog.ShowDialog() != true) return;
-        _pageKeysNavigatePdfs = dialog.PageKeysNavigatePdfs;
         _rememberLastPage = dialog.RememberLastPage;
         if (_rememberLastPage) RememberCurrentPage();
         StatusText.Text = _rememberLastPage
@@ -1520,7 +1546,7 @@ public partial class MainWindow : Window
     }
 
     private void ShortcutsMenuItem_Click(object sender, RoutedEventArgs e) => ReaderDialog.Show(this,
-        "Ctrl+N       Nueva ventana\nCtrl+W       Cerrar ventana\nCtrl+O       Abrir un PDF\nCtrl+S       Guardar PDF de Internet en Documentos\nCtrl+Shift+S Guardar una copia\nCtrl+F       Buscar texto\nCtrl+P       Imprimir\nCtrl++/-     Zoom\nCtrl+0       Ajustar al ancho\nCtrl+RePág   PDF anterior\nCtrl+AvPág   PDF siguiente\nRePág/AvPág  Página anterior/siguiente (configurable)\nCtrl+rueda   Zoom",
+        "Ctrl+N       Nueva ventana\nCtrl+W       Cerrar ventana\nCtrl+O       Abrir un PDF\nCtrl+S       Guardar PDF de Internet en Documentos\nCtrl+Shift+S Guardar una copia\nCtrl+F       Buscar texto\nCtrl+P       Imprimir\nCtrl++/-     Zoom\nCtrl+0       Ajustar al ancho\nCtrl+RePág   PDF anterior\nCtrl+AvPág   PDF siguiente\nRePág/AvPág  Página anterior/siguiente\nInicio/Fin   Primera/última página\nCtrl+rueda   Zoom",
         "Atajos de teclado");
 
     private void TitleRegion_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -1680,7 +1706,7 @@ public partial class MainWindow : Window
 
 public sealed record WindowSettings(double Width, bool? ShowVerticalScrollBar = null,
     double? Height = null, double? Left = null, double? Top = null, bool IsMaximized = false,
-    IReadOnlyList<string>? RecentFiles = null, bool PageKeysNavigatePdfs = false,
+    IReadOnlyList<string>? RecentFiles = null,
     IReadOnlyDictionary<string, int>? LastPages = null, bool RememberLastPage = false);
 public sealed record TextWord(string Text, double Left, double Bottom, double Width, double Height);
 public sealed record PageTextData(double Width, double Height, IReadOnlyList<TextWord> Words);
