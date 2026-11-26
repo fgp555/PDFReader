@@ -58,6 +58,7 @@
                         <MenuItem Header="_Nueva ventana" InputGestureText="Ctrl+N" Click="NewWindowMenuItem_Click" />
                         <MenuItem Header="_Abrir PDF…" InputGestureText="Ctrl+O" Click="OpenButton_Click" />
                         <MenuItem Header="_Guardar como…" InputGestureText="Ctrl+Shift+S" Click="SaveAsMenuItem_Click" />
+                        <MenuItem x:Name="FavoriteMenuItem" Header="Agregar a _favoritos" Click="FavoriteMenuItem_Click" IsEnabled="False" />
                         <MenuItem x:Name="RecentFilesMenu" Header="Archivos _recientes" />
                         <Separator />
                         <MenuItem Header="_Imprimir…" InputGestureText="Ctrl+P" Click="PrintMenuItem_Click" />
@@ -151,38 +152,40 @@
                     </ControlTemplate>
                 </ScrollViewer.Template>
                 <ScrollViewer.ContextMenu>
-                    <ContextMenu>
+                    <ContextMenu Background="{DynamicResource WpfUi.Dialog}"
+                                 BorderBrush="{DynamicResource WpfUi.Border}"
+                                 Foreground="{DynamicResource WpfUi.Text}"
+                                 Padding="2">
+                        <ContextMenu.Template>
+                            <ControlTemplate TargetType="ContextMenu">
+                                <Border Background="{TemplateBinding Background}"
+                                        BorderBrush="{TemplateBinding BorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="4"
+                                        Padding="{TemplateBinding Padding}">
+                                    <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Cycle" />
+                                </Border>
+                            </ControlTemplate>
+                        </ContextMenu.Template>
                         <ContextMenu.Resources>
-                            <Style x:Key="TextOnlyContextMenuItem" TargetType="MenuItem">
+                            <Style x:Key="TextOnlyContextMenuButton" TargetType="Button">
                                 <Setter Property="Background" Value="Transparent" />
                                 <Setter Property="Foreground" Value="{DynamicResource WpfUi.Text}" />
+                                <Setter Property="FocusVisualStyle" Value="{x:Null}" />
                                 <Setter Property="Padding" Value="10,6" />
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                                 <Setter Property="Template">
                                     <Setter.Value>
-                                        <ControlTemplate TargetType="MenuItem">
+                                        <ControlTemplate TargetType="Button">
                                             <Border x:Name="Surface" Background="{TemplateBinding Background}"
                                                     CornerRadius="3" Padding="{TemplateBinding Padding}">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="Auto" />
-                                                    </Grid.ColumnDefinitions>
-                                                    <ContentPresenter ContentSource="Header" RecognizesAccessKey="True"
-                                                                      VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="1" Text="{TemplateBinding InputGestureText}"
-                                                               Foreground="{DynamicResource WpfUi.TextMuted}"
-                                                               Margin="24,0,0,0" VerticalAlignment="Center" />
-                                                </Grid>
+                                                <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                                                  VerticalAlignment="Center" />
                                             </Border>
                                             <ControlTemplate.Triggers>
-                                                <Trigger Property="IsHighlighted" Value="True">
+                                                <Trigger Property="IsMouseOver" Value="True">
                                                     <Setter TargetName="Surface" Property="Background"
                                                             Value="{DynamicResource WpfUi.ControlHover}" />
-                                                </Trigger>
-                                                <Trigger Property="IsKeyboardFocused" Value="True">
-                                                    <Setter TargetName="Surface" Property="BorderBrush"
-                                                            Value="{DynamicResource WpfUi.Focus}" />
-                                                    <Setter TargetName="Surface" Property="BorderThickness" Value="1" />
                                                 </Trigger>
                                                 <Trigger Property="IsEnabled" Value="False">
                                                     <Setter Property="Opacity" Value="0.4" />
@@ -193,9 +196,20 @@
                                 </Setter>
                             </Style>
                         </ContextMenu.Resources>
-                        <MenuItem Header="_Copiar texto" InputGestureText="Ctrl+C"
-                                  Style="{StaticResource TextOnlyContextMenuItem}"
-                                  Click="CopySelectedTextMenuItem_Click" />
+                        <Button Style="{StaticResource TextOnlyContextMenuButton}"
+                                Focusable="False" IsTabStop="False"
+                                Click="CopySelectedTextMenuItem_Click">
+                            <Grid MinWidth="128">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="Copiar texto" VerticalAlignment="Center" />
+                                <TextBlock Grid.Column="1" Text="Ctrl+C"
+                                           Foreground="{DynamicResource WpfUi.TextMuted}"
+                                           Margin="24,0,0,0" VerticalAlignment="Center" />
+                            </Grid>
+                        </Button>
                     </ContextMenu>
                 </ScrollViewer.ContextMenu>
                 <StackPanel x:Name="PagesPanel" VerticalAlignment="Top" />
@@ -216,8 +230,15 @@
                         <Button x:Name="EmptyStateAction" Style="{StaticResource WpfUi.PrimaryButton}" Content="Seleccionar un PDF"
                                 HorizontalAlignment="Center" Click="OpenButton_Click" AutomationProperties.Name="Seleccionar un archivo PDF" />
                     </StackPanel>
-                    <StackPanel x:Name="RecentFilesSection" Visibility="Collapsed" Width="390"
+                    <StackPanel x:Name="FavoriteFilesSection" Visibility="Collapsed" Width="390"
                                 HorizontalAlignment="Center" Margin="0,26,0,0">
+                        <Border Height="1" Background="{DynamicResource WpfUi.Border}" Margin="0,0,0,14" />
+                        <TextBlock Text="Favoritos" FontSize="12" FontWeight="SemiBold"
+                                   Style="{StaticResource WpfUi.SecondaryText}" Margin="8,0,8,6" />
+                        <StackPanel x:Name="FavoriteFilesPanel" />
+                    </StackPanel>
+                    <StackPanel x:Name="RecentFilesSection" Visibility="Collapsed" Width="390"
+                                HorizontalAlignment="Center" Margin="0,18,0,0">
                         <Border Height="1" Background="{DynamicResource WpfUi.Border}" Margin="0,0,0,14" />
                         <TextBlock Text="Abiertos recientemente" FontSize="12" FontWeight="SemiBold"
                                    Style="{StaticResource WpfUi.SecondaryText}" Margin="8,0,8,6" />
@@ -304,6 +325,11 @@
                             IsEnabled="False" Click="DeletePdfButton_Click"
                             AutomationProperties.Name="Eliminar PDF actual" ToolTip="Enviar PDF actual a la Papelera">
                         <TextBlock Style="{StaticResource WpfUi.Icon}" Text="&#xE74D;" />
+                    </Button>
+                    <Button x:Name="FavoriteButton" Style="{StaticResource WpfUi.FooterIconButton}"
+                            IsEnabled="False" Click="FavoriteButton_Click"
+                            AutomationProperties.Name="Agregar PDF actual a favoritos" ToolTip="Agregar a favoritos">
+                        <TextBlock x:Name="FavoriteGlyph" Style="{StaticResource WpfUi.Icon}" Text="&#xE734;" />
                     </Button>
                     <TextBlock x:Name="ZoomText" Text="100%" MinWidth="38" VerticalAlignment="Center"
                                TextAlignment="Center" Style="{StaticResource WpfUi.MutedText}" ToolTip="Zoom (Ctrl+rueda)" />

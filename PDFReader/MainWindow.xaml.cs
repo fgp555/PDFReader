@@ -62,8 +62,14 @@ public partial class MainWindow : Window
     private string? _documentPassword;
     private bool _isInternetDocument;
     private readonly List<string> _recentFiles = [];
+    private readonly List<string> _recentFilesOpenedThisSession = [];
+    private bool _recentFilesCleared;
+    private readonly List<string> _favoriteFiles = [];
+    private readonly List<string> _favoritesAddedThisSession = [];
+    private readonly HashSet<string> _favoritesRemovedThisSession = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<(int Page, int Word)> _findResults = [];
     private int _findResultIndex = -1;
+    private int _findStartPage;
     private IReadOnlyList<string> _folderPdfs = [];
     private int _folderPdfIndex = -1;
     private bool _isFullscreen;
@@ -83,6 +89,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         LoadWindowSettings();
         RebuildRecentFilesMenu();
+        RebuildFavoriteFiles();
         _resizeTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
         _resizeTimer.Tick += async (_, _) =>
         {
@@ -284,6 +291,7 @@ public partial class MainWindow : Window
             ? $"{_folderPdfIndex + 1} / {_folderPdfs.Count}"
             : "— / —";
         DeletePdfButton.IsEnabled = ready && _currentPath is not null;
+        UpdateFavoriteControls();
         DocumentThemeButton.IsEnabled = ready && _displayedPage is not null;
         CopyPageButton.IsEnabled = ready && _displayedPage is not null;
         SaveInternetButton.IsEnabled = ready && _isInternetDocument;
@@ -747,13 +755,6 @@ public partial class MainWindow : Window
 
     private void DocumentViewport_MouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton == MouseButton.Left && e.ClickCount == 2 && Keyboard.Modifiers == ModifierKeys.None)
-        {
-            ClearTextSelection();
-            ToggleFullscreen();
-            e.Handled = true;
-            return;
-        }
         if (e.ChangedButton == MouseButton.Middle && Keyboard.Modifiers == ModifierKeys.None)
         {
             _documentPressStart = e.GetPosition(this);
@@ -765,13 +766,33 @@ public partial class MainWindow : Window
             if (TryHitTextWord(e, out var pageIndex, out var wordIndex))
             {
                 _selectionPage = pageIndex;
-                _selectionAnchor = _selectionEnd = wordIndex;
+                if (e.ClickCount >= 3) SelectTextLine(pageIndex, wordIndex);
+                else _selectionAnchor = _selectionEnd = wordIndex;
                 DocumentViewport.CaptureMouse();
                 DrawTextSelection();
                 e.Handled = true;
             }
             else ClearTextSelection();
         }
+    }
+
+    private void SelectTextLine(int pageIndex, int wordIndex)
+    {
+        if (pageIndex < 0 || pageIndex >= _pageText.Count ||
+            _pageText[pageIndex] is not PageTextData data ||
+            wordIndex < 0 || wordIndex >= data.Words.Count) return;
+
+        var target = data.Words[wordIndex];
+        var targetCenter = target.Bottom + target.Height / 2;
+        static bool IsSameLine(TextWord word, double center, double targetHeight) =>
+            Math.Abs(word.Bottom + word.Height / 2 - center) <= Math.Max(targetHeight, word.Height) * 0.6;
+
+        var first = wordIndex;
+        while (first > 0 && IsSameLine(data.Words[first - 1], targetCenter, target.Height)) first--;
+        var last = wordIndex;
+        while (last + 1 < data.Words.Count && IsSameLine(data.Words[last + 1], targetCenter, target.Height)) last++;
+        _selectionAnchor = first;
+        _selectionEnd = last;
     }
 
     private void DocumentViewport_MouseMove(object sender, MouseEventArgs e)
@@ -938,8 +959,14 @@ public partial class MainWindow : Window
                     foreach (var item in settings.LastPages)
                         if (item.Value > 0) _lastPages[item.Key] = item.Value;
                 ApplyVerticalScrollBarVisibility();
-                _recentFiles.AddRange(settings.RecentFiles?.Where(File.Exists).Take(10) ?? []);
+                _recentFiles.AddRange(settings.RecentFiles?
+                    .Where(path => File.Exists(path) && !IsTemporaryStoragePath(path))
+                    .Take(10) ?? []);
+                _favoriteFiles.AddRange(settings.FavoriteFiles?
+                    .Where(path => !IsTemporaryStoragePath(path))
+                    .Distinct(StringComparer.OrdinalIgnoreCase) ?? []);
                 RebuildRecentFilesMenu();
+                RebuildFavoriteFiles();
                 if (settings.Height is not > 0 || settings.Left is null || settings.Top is null) return;
 
                 var virtualArea = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
@@ -989,12 +1016,24 @@ public partial class MainWindow : Window
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
+        using var settingsMutex = new Mutex(false, @"Local\PDFReader.Settings");
+        var ownsSettingsMutex = false;
         try
         {
+            try
+            {
+                ownsSettingsMutex = settingsMutex.WaitOne(TimeSpan.FromSeconds(3));
+            }
+            catch (AbandonedMutexException)
+            {
+                ownsSettingsMutex = true;
+            }
             if (_currentPath is not null && _totalPages > 0)
                 _currentPage = Math.Clamp(GetVisiblePage(), 1, _totalPages);
             RememberCurrentPage();
             Directory.CreateDirectory(Path.GetDirectoryName(_settingsPath)!);
+            MergeRecentFilesFromDisk();
+            MergeFavoriteFilesFromDisk();
             var bounds = _isFullscreen
                 ? _fullscreenRestoreBounds
                 : WindowState == WindowState.Normal
@@ -1007,10 +1046,61 @@ public partial class MainWindow : Window
                 Math.Max(MinHeight, bounds.Height), bounds.Left, bounds.Top,
                 wasMaximized, _recentFiles,
                 _lastPages.TakeLast(100).ToDictionary(item => item.Key, item => item.Value,
-                    StringComparer.OrdinalIgnoreCase), _rememberLastPage);
+                    StringComparer.OrdinalIgnoreCase), _rememberLastPage, _favoriteFiles);
             File.WriteAllText(_settingsPath, JsonSerializer.Serialize(settings));
         }
         catch { }
+        finally
+        {
+            if (ownsSettingsMutex) settingsMutex.ReleaseMutex();
+        }
+    }
+
+    private void MergeRecentFilesFromDisk()
+    {
+        IEnumerable<string> diskRecentFiles = [];
+        if (!_recentFilesCleared && File.Exists(_settingsPath))
+        {
+            try
+            {
+                diskRecentFiles = JsonSerializer.Deserialize<WindowSettings>(File.ReadAllText(_settingsPath))
+                    ?.RecentFiles ?? [];
+            }
+            catch { }
+        }
+
+        var merged = _recentFilesOpenedThisSession
+            .Concat(diskRecentFiles)
+            .Concat(_recentFiles)
+            .Where(path => File.Exists(path) && !IsTemporaryStoragePath(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(10)
+            .ToArray();
+        _recentFiles.Clear();
+        _recentFiles.AddRange(merged);
+    }
+
+    private void MergeFavoriteFilesFromDisk()
+    {
+        IEnumerable<string> diskFavorites = [];
+        if (File.Exists(_settingsPath))
+        {
+            try
+            {
+                diskFavorites = JsonSerializer.Deserialize<WindowSettings>(File.ReadAllText(_settingsPath))
+                    ?.FavoriteFiles ?? [];
+            }
+            catch { }
+        }
+
+        var merged = _favoritesAddedThisSession
+            .Concat(diskFavorites)
+            .Concat(_favoriteFiles)
+            .Where(path => !_favoritesRemovedThisSession.Contains(path) && !IsTemporaryStoragePath(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        _favoriteFiles.Clear();
+        _favoriteFiles.AddRange(merged);
     }
 
     private void NewWindowButton_Click(object sender, RoutedEventArgs e) => LaunchNewInstance();
@@ -1109,6 +1199,7 @@ public partial class MainWindow : Window
                 Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
                 Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
             _recentFiles.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+            RemoveFavorite(path);
             _lastPages.Remove(path);
             RebuildRecentFilesMenu();
 
@@ -1179,7 +1270,14 @@ public partial class MainWindow : Window
     private void AddRecentFile(string path)
     {
         _recentFiles.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+        if (IsTemporaryStoragePath(path))
+        {
+            RebuildRecentFilesMenu();
+            return;
+        }
         _recentFiles.Insert(0, path);
+        _recentFilesOpenedThisSession.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+        _recentFilesOpenedThisSession.Insert(0, path);
         if (_recentFiles.Count > 10) _recentFiles.RemoveRange(10, _recentFiles.Count - 10);
         RebuildRecentFilesMenu();
     }
@@ -1188,7 +1286,8 @@ public partial class MainWindow : Window
     {
         RecentFilesMenu.Items.Clear();
         RecentFilesPanel.Children.Clear();
-        var validPaths = _recentFiles.Where(File.Exists).ToArray();
+        _recentFiles.RemoveAll(path => !File.Exists(path) || IsTemporaryStoragePath(path));
+        var validPaths = _recentFiles.ToArray();
         foreach (var path in validPaths)
         {
             var item = new MenuItem { Header = Path.GetFileName(path), ToolTip = path, Tag = path };
@@ -1201,7 +1300,13 @@ public partial class MainWindow : Window
         {
             RecentFilesMenu.Items.Add(new Separator());
             var clear = new MenuItem { Header = "Limpiar lista" };
-            clear.Click += (_, _) => { _recentFiles.Clear(); RebuildRecentFilesMenu(); };
+            clear.Click += (_, _) =>
+            {
+                _recentFiles.Clear();
+                _recentFilesOpenedThisSession.Clear();
+                _recentFilesCleared = true;
+                RebuildRecentFilesMenu();
+            };
             RecentFilesMenu.Items.Add(clear);
         }
 
@@ -1247,6 +1352,101 @@ public partial class MainWindow : Window
         RecentFilesSection.Visibility = RecentFilesPanel.Children.Count > 0
             ? Visibility.Visible
             : Visibility.Collapsed;
+    }
+
+    private void FavoriteButton_Click(object sender, RoutedEventArgs e) => ToggleCurrentFavorite();
+    private void FavoriteMenuItem_Click(object sender, RoutedEventArgs e) => ToggleCurrentFavorite();
+
+    private void ToggleCurrentFavorite()
+    {
+        if (_currentPath is null || IsTemporaryStoragePath(_currentPath)) return;
+        if (_favoriteFiles.Contains(_currentPath, StringComparer.OrdinalIgnoreCase))
+        {
+            RemoveFavorite(_currentPath);
+            StatusText.Text = "Se quitó de favoritos";
+        }
+        else
+        {
+            _favoriteFiles.Insert(0, _currentPath);
+            _favoritesAddedThisSession.RemoveAll(path => string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase));
+            _favoritesAddedThisSession.Insert(0, _currentPath);
+            _favoritesRemovedThisSession.Remove(_currentPath);
+            StatusText.Text = "Se agregó a favoritos";
+        }
+        RebuildFavoriteFiles();
+        UpdateFavoriteControls();
+    }
+
+    private void RemoveFavorite(string path)
+    {
+        _favoriteFiles.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+        _favoritesAddedThisSession.RemoveAll(item => string.Equals(item, path, StringComparison.OrdinalIgnoreCase));
+        _favoritesRemovedThisSession.Add(path);
+        RebuildFavoriteFiles();
+        UpdateFavoriteControls();
+    }
+
+    private void UpdateFavoriteControls()
+    {
+        var canFavorite = _currentPath is not null && File.Exists(_currentPath) && !IsTemporaryStoragePath(_currentPath);
+        var isFavorite = canFavorite && _favoriteFiles.Contains(_currentPath!, StringComparer.OrdinalIgnoreCase);
+        FavoriteButton.IsEnabled = canFavorite;
+        FavoriteMenuItem.IsEnabled = canFavorite;
+        FavoriteGlyph.Text = isFavorite ? "\uE735" : "\uE734";
+        FavoriteButton.ToolTip = isFavorite ? "Quitar de favoritos" : "Agregar a favoritos";
+        FavoriteMenuItem.Header = isFavorite ? "Quitar de _favoritos" : "Agregar a _favoritos";
+        System.Windows.Automation.AutomationProperties.SetName(FavoriteButton,
+            isFavorite ? "Quitar PDF actual de favoritos" : "Agregar PDF actual a favoritos");
+    }
+
+    private void RebuildFavoriteFiles()
+    {
+        FavoriteFilesPanel.Children.Clear();
+        foreach (var path in _favoriteFiles)
+        {
+            var exists = File.Exists(path);
+            var labels = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left };
+            labels.Children.Add(new TextBlock
+            {
+                Text = Path.GetFileName(path), FontSize = 12, TextAlignment = TextAlignment.Left,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            var location = new TextBlock
+            {
+                Text = exists ? Path.GetDirectoryName(path) ?? path : "No encontrado",
+                FontSize = 10, Margin = new Thickness(0, 2, 0, 0), TextAlignment = TextAlignment.Left,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            location.SetResourceReference(TextBlock.ForegroundProperty, "WpfUi.TextMuted");
+            labels.Children.Add(location);
+
+            var button = new Button
+            {
+                Style = (Style)FindResource("RecentFileButtonStyle"), Content = labels, Tag = path, ToolTip = path,
+                Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                Padding = new Thickness(8, 5, 8, 5), MinHeight = 42,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left
+            };
+            System.Windows.Automation.AutomationProperties.SetName(button, $"Abrir favorito: {Path.GetFileName(path)}");
+            button.Click += (_, _) =>
+            {
+                var favoritePath = (string)button.Tag;
+                if (File.Exists(favoritePath)) OpenPdf(favoritePath);
+                else StatusText.Text = "El archivo favorito ya no está en esa ubicación";
+            };
+            var contextMenu = new ContextMenu();
+            var show = new MenuItem { Header = "Mostrar en el Explorador", IsEnabled = exists };
+            show.Click += (_, _) => Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+            var remove = new MenuItem { Header = "Quitar de favoritos" };
+            remove.Click += (_, _) => RemoveFavorite(path);
+            contextMenu.Items.Add(show);
+            contextMenu.Items.Add(remove);
+            button.ContextMenu = contextMenu;
+            FavoriteFilesPanel.Children.Add(button);
+        }
+        FavoriteFilesSection.Visibility = FavoriteFilesPanel.Children.Count > 0
+            ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private string? PromptForPassword(string fileName)
@@ -1342,12 +1542,30 @@ public partial class MainWindow : Window
         }
         catch { }
 
-        var fullPath = Path.GetFullPath(path);
-        var temporary = Path.GetFullPath(Path.GetTempPath());
-        var internetCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "Microsoft", "Windows", "INetCache") + Path.DirectorySeparatorChar;
-        return fullPath.StartsWith(temporary, StringComparison.OrdinalIgnoreCase) ||
-               fullPath.StartsWith(internetCache, StringComparison.OrdinalIgnoreCase);
+        return IsTemporaryStoragePath(path);
+    }
+
+    internal static bool IsTemporaryStoragePath(string path)
+    {
+        try
+        {
+            var fullPath = Path.GetFullPath(path);
+            var temporary = Path.GetFullPath(Path.GetTempPath());
+            var internetCache = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Microsoft", "Windows", "INetCache");
+            return IsPathInside(fullPath, temporary) || IsPathInside(fullPath, internetCache);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool IsPathInside(string fullPath, string directory)
+    {
+        var normalizedDirectory = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory))
+                                  + Path.DirectorySeparatorChar;
+        return fullPath.StartsWith(normalizedDirectory, StringComparison.OrdinalIgnoreCase);
     }
 
     private void PropertiesMenuItem_Click(object sender, RoutedEventArgs e)
@@ -1410,6 +1628,7 @@ public partial class MainWindow : Window
 
     private void FindMenuItem_Click(object sender, RoutedEventArgs e)
     {
+        _findStartPage = Math.Clamp(GetVisiblePage() - 1, 0, Math.Max(0, _pageText.Count - 1));
         FindPanel.Visibility = Visibility.Visible;
         FindTextBox.Focus();
         FindTextBox.SelectAll();
@@ -1438,11 +1657,16 @@ public partial class MainWindow : Window
         _findResults.Clear();
         var query = FindTextBox.Text.Trim();
         if (query.Length > 0)
-            for (var page = 0; page < _pageText.Count; page++)
+        {
+            var startPage = Math.Clamp(_findStartPage, 0, Math.Max(0, _pageText.Count - 1));
+            var pageOrder = Enumerable.Range(startPage, _pageText.Count - startPage)
+                .Concat(Enumerable.Range(0, startPage));
+            foreach (var page in pageOrder)
                 if (_pageText[page] is PageTextData data)
                     for (var word = 0; word < data.Words.Count; word++)
                         if (data.Words[word].Text.Contains(query, StringComparison.CurrentCultureIgnoreCase))
                             _findResults.Add((page, word));
+        }
         _findResultIndex = _findResults.Count > 0 ? 0 : -1;
         ShowCurrentFindResult();
     }
@@ -1461,8 +1685,36 @@ public partial class MainWindow : Window
         var result = _findResults[_findResultIndex];
         _selectionPage = result.Page;
         _selectionAnchor = _selectionEnd = result.Word;
-        ScrollToPage(result.Page + 1);
+        ScrollToFindResult(result.Page, result.Word);
         DrawTextSelection();
+    }
+
+    private void ScrollToFindResult(int pageIndex, int wordIndex)
+    {
+        if (pageIndex < 0 || pageIndex >= PagesPanel.Children.Count ||
+            pageIndex >= _pageText.Count || _pageText[pageIndex] is not PageTextData data ||
+            wordIndex < 0 || wordIndex >= data.Words.Count ||
+            PagesPanel.Children[pageIndex] is not FrameworkElement page) return;
+
+        PagesPanel.UpdateLayout();
+        double pageTop = 0;
+        for (var index = 0; index < pageIndex; index++)
+            if (PagesPanel.Children[index] is FrameworkElement preceding)
+                pageTop += preceding.ActualHeight + preceding.Margin.Top + preceding.Margin.Bottom;
+
+        var word = data.Words[wordIndex];
+        var scale = page.ActualWidth / data.Width;
+        var wordTop = (data.Height - word.Bottom - word.Height) * scale;
+        var focusLine = Math.Max(48, DocumentViewport.ViewportHeight * 0.35);
+        var targetOffset = Math.Clamp(pageTop + wordTop - focusLine, 0,
+            Math.Max(0, DocumentViewport.ExtentHeight - DocumentViewport.ViewportHeight));
+        DocumentViewport.ScrollToVerticalOffset(targetOffset);
+
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+        {
+            DrawTextSelection();
+            DocumentViewport.ScrollToVerticalOffset(targetOffset);
+        });
     }
 
     private void ZoomInMenuItem_Click(object sender, RoutedEventArgs e) => ChangeZoom(0.1);
@@ -1478,9 +1730,20 @@ public partial class MainWindow : Window
     private void ChangeZoom(double delta) => SetZoom(Math.Round((_zoomFactor + delta) * 10) / 10);
     private void SetZoom(double zoom)
     {
+        if (PagesPanel.Children.Count > 0)
+            _resizeAnchor ??= CaptureTopAnchor();
         _zoomFactor = Math.Clamp(zoom, 0.5, 3);
         ZoomText.Text = $"{_zoomFactor:P0}";
         UpdateDisplayedPageWidths(Math.Max(1, DocumentViewport.ViewportWidth) * _zoomFactor);
+        PagesPanel.UpdateLayout();
+        if (_resizeAnchor is { } immediateAnchor)
+            RestoreTopAnchor(immediateAnchor);
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, () =>
+        {
+            PagesPanel.UpdateLayout();
+            if (_resizeAnchor is { } renderAnchor)
+                RestoreTopAnchor(renderAnchor);
+        });
         _resizeTimer.Stop();
         _resizeTimer.Start();
     }
@@ -1502,7 +1765,8 @@ public partial class MainWindow : Window
     private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
     {
         var documentKeysAvailable = _totalPages > 0 && Keyboard.FocusedElement is not TextBoxBase;
-        if (_isFullscreen && e.Key == Key.Escape) { ExitFullscreen(); e.Handled = true; }
+        if (Keyboard.Modifiers == ModifierKeys.None && e.Key == Key.F11) { ToggleFullscreen(); e.Handled = true; }
+        else if (_isFullscreen && e.Key == Key.Escape) { ExitFullscreen(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.W) { CloseDocumentOrWindow(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.C && _selectionPage >= 0) { CopySelectedText(); e.Handled = true; }
         else if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.N) { LaunchNewInstance(); e.Handled = true; }
@@ -1546,7 +1810,7 @@ public partial class MainWindow : Window
     }
 
     private void ShortcutsMenuItem_Click(object sender, RoutedEventArgs e) => ReaderDialog.Show(this,
-        "Ctrl+N       Nueva ventana\nCtrl+W       Cerrar ventana\nCtrl+O       Abrir un PDF\nCtrl+S       Guardar PDF de Internet en Documentos\nCtrl+Shift+S Guardar una copia\nCtrl+F       Buscar texto\nCtrl+P       Imprimir\nCtrl++/-     Zoom\nCtrl+0       Ajustar al ancho\nCtrl+RePág   PDF anterior\nCtrl+AvPág   PDF siguiente\nRePág/AvPág  Página anterior/siguiente\nInicio/Fin   Primera/última página\nCtrl+rueda   Zoom",
+        "Ctrl+N       Nueva ventana\nCtrl+W       Cerrar ventana\nCtrl+O       Abrir un PDF\nCtrl+S       Guardar PDF de Internet en Documentos\nCtrl+Shift+S Guardar una copia\nCtrl+F       Buscar texto\nCtrl+P       Imprimir\nCtrl++/-     Zoom\nCtrl+0       Ajustar al ancho\nCtrl+RePág   PDF anterior\nCtrl+AvPág   PDF siguiente\nRePág/AvPág  Página anterior/siguiente\nInicio/Fin   Primera/última página\nF11          Pantalla completa\nCtrl+rueda   Zoom",
         "Atajos de teclado");
 
     private void TitleRegion_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -1707,7 +1971,8 @@ public partial class MainWindow : Window
 public sealed record WindowSettings(double Width, bool? ShowVerticalScrollBar = null,
     double? Height = null, double? Left = null, double? Top = null, bool IsMaximized = false,
     IReadOnlyList<string>? RecentFiles = null,
-    IReadOnlyDictionary<string, int>? LastPages = null, bool RememberLastPage = false);
+    IReadOnlyDictionary<string, int>? LastPages = null, bool RememberLastPage = false,
+    IReadOnlyList<string>? FavoriteFiles = null);
 public sealed record TextWord(string Text, double Left, double Bottom, double Width, double Height);
 public sealed record PageTextData(double Width, double Height, IReadOnlyList<TextWord> Words);
 public readonly record struct ReadingAnchor(int PageIndex, double Fraction);
