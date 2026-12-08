@@ -137,7 +137,7 @@
                                                     CanContentScroll="{TemplateBinding CanContentScroll}"
                                                     Margin="{TemplateBinding Padding}" />
                             <ScrollBar x:Name="PART_VerticalScrollBar" Panel.ZIndex="2"
-                                       Orientation="Vertical" HorizontalAlignment="Right"
+                                       Orientation="Vertical" HorizontalAlignment="Right" Cursor="Hand"
                                        Value="{TemplateBinding VerticalOffset}"
                                        Maximum="{TemplateBinding ScrollableHeight}"
                                        ViewportSize="{TemplateBinding ViewportHeight}"
@@ -214,7 +214,7 @@
                 </ScrollViewer.ContextMenu>
                 <StackPanel x:Name="PagesPanel" VerticalAlignment="Top" />
             </ScrollViewer>
-            <Grid x:Name="EmptyState" Background="{DynamicResource WpfUi.Workspace}">
+            <Grid x:Name="EmptyState" Background="{DynamicResource WpfUi.Workspace}" PreviewMouseDown="EmptyState_MouseDown">
                 <StackPanel HorizontalAlignment="Stretch" VerticalAlignment="Center" Margin="24">
                     <StackPanel HorizontalAlignment="Center" Width="390">
                         <Border Width="62" Height="68" CornerRadius="5" BorderBrush="{DynamicResource WpfUi.BorderStrong}"

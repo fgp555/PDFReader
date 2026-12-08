@@ -53,6 +53,7 @@ public partial class MainWindow : Window
     private bool _showVerticalScrollBar = true;
     private Point? _documentPressStart;
     private Point? _windowDragOffset;
+    private bool _isSelectingTextByWord;
     private int _selectionPage = -1;
     private int _selectionAnchor = -1;
     private int _selectionEnd = -1;
@@ -324,7 +325,9 @@ public partial class MainWindow : Window
         var path = _currentPath;
         var dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
         var availableWidth = DocumentViewport.ViewportWidth > 0 ? DocumentViewport.ViewportWidth : ActualWidth;
-        var pixelWidth = Math.Clamp((int)Math.Ceiling(Math.Max(MinWidth, availableWidth) * _zoomFactor * dpi), 360, 4000);
+        var displayPixelWidth = Math.Clamp((int)Math.Ceiling(availableWidth * _zoomFactor * dpi), 1, 4000);
+        // Supersample small pages without increasing the cost of wide or zoomed views.
+        var pixelWidth = Math.Clamp(Math.Max(displayPixelWidth, Math.Min(2 * displayPixelWidth, 1600)), 360, 4000);
         _renderPixelWidth = pixelWidth;
         if (showLoading) LoadingOverlay.Visibility = Visibility.Visible;
 
@@ -372,7 +375,8 @@ public partial class MainWindow : Window
         {
             var pageImage = new Image { Stretch = Stretch.Uniform, StretchDirection = StretchDirection.Both,
                 HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top,
-                IsHitTestVisible = false };
+                IsHitTestVisible = false, SnapsToDevicePixels = true };
+            System.Windows.Media.RenderOptions.SetBitmapScalingMode(pageImage, BitmapScalingMode.HighQuality);
             var selectionLayer = new Canvas { Background = Brushes.Transparent };
             var initialRatio = _rotation % 2 == 0 ? _pageAspectRatio : 1 / _pageAspectRatio;
             var surface = new Grid { Width = width, Height = width / initialRatio,
@@ -486,10 +490,7 @@ public partial class MainWindow : Window
         var textData = await Task.Run(() =>
         {
             using var document = OpenPdfPig(path, _documentPassword);
-            var page = document.GetPage(pageIndex + 1);
-            var words = RepairFragmentedWords(page.GetWords().Select(word => new TextWord(word.Text,
-                word.BoundingBox.Left, word.BoundingBox.Bottom, word.BoundingBox.Width, word.BoundingBox.Height)));
-            return new PageTextData((double)page.Width, (double)page.Height, words);
+            return ReadPageText(document.GetPage(pageIndex + 1));
         });
         if (requestVersion != _renderRequestVersion || !string.Equals(path, _currentPath, StringComparison.OrdinalIgnoreCase)) return;
         _pageText[pageIndex] = textData;
@@ -510,10 +511,7 @@ public partial class MainWindow : Window
                 var result = new PageTextData[document.NumberOfPages];
                 for (var index = 0; index < result.Length; index++)
                 {
-                    var page = document.GetPage(index + 1);
-                    var words = RepairFragmentedWords(page.GetWords().Select(word => new TextWord(word.Text,
-                        word.BoundingBox.Left, word.BoundingBox.Bottom, word.BoundingBox.Width, word.BoundingBox.Height)));
-                    result[index] = new PageTextData((double)page.Width, (double)page.Height, words);
+                    result[index] = ReadPageText(document.GetPage(index + 1));
                 }
                 return result;
             });
@@ -524,6 +522,48 @@ public partial class MainWindow : Window
         catch
         {
             // Rendering remains available even if text extraction fails for a malformed PDF.
+        }
+    }
+
+    internal static PageTextData ReadPageText(UglyToad.PdfPig.Content.Page page)
+    {
+        var horizontal = new List<TextWord>();
+        var rotated = new List<TextWord>();
+        foreach (var word in page.GetWords())
+        {
+            if (string.IsNullOrWhiteSpace(word.Text)) continue;
+            var bounds = word.BoundingBox;
+            var item = new TextWord(word.Text, bounds.Left, bounds.Bottom, bounds.Width, bounds.Height);
+            if (word.Letters[0].TextOrientation == UglyToad.PdfPig.Content.TextOrientation.Horizontal)
+                horizontal.Add(item);
+            else
+                rotated.Add(item);
+        }
+
+        var ordered = new List<TextWord>();
+        var line = new List<TextWord>();
+        var lineIndex = 0;
+        foreach (var word in horizontal.OrderByDescending(word => word.Bottom))
+        {
+            if (line.Count > 0 &&
+                line[0].Bottom - word.Bottom > Math.Max(line[0].Height, word.Height) * 0.5)
+            {
+                AppendLine();
+                line.Clear();
+            }
+
+            line.Add(word);
+        }
+        if (line.Count > 0) AppendLine();
+
+        ordered.AddRange(rotated);
+        return new PageTextData(page.Width, page.Height, ordered);
+
+        void AppendLine()
+        {
+            foreach (var word in RepairFragmentedWords(line.OrderBy(word => word.Left)))
+                ordered.Add(word with { LineIndex = lineIndex });
+            lineIndex++;
         }
     }
 
@@ -753,6 +793,14 @@ public partial class MainWindow : Window
         DocumentViewport.ScrollToVerticalOffset(offset);
     }
 
+    private void EmptyState_MouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Middle || Keyboard.Modifiers != ModifierKeys.None) return;
+        _documentPressStart = e.GetPosition(this);
+        DocumentViewport.CaptureMouse();
+        e.Handled = true;
+    }
+
     private void DocumentViewport_MouseDown(object sender, MouseButtonEventArgs e)
     {
         if (e.ChangedButton == MouseButton.Middle && Keyboard.Modifiers == ModifierKeys.None)
@@ -766,7 +814,8 @@ public partial class MainWindow : Window
             if (TryHitTextWord(e, out var pageIndex, out var wordIndex))
             {
                 _selectionPage = pageIndex;
-                if (e.ClickCount >= 3) SelectTextLine(pageIndex, wordIndex);
+                _isSelectingTextByWord = e.ClickCount < 3;
+                if (!_isSelectingTextByWord) SelectTextLine(pageIndex, wordIndex);
                 else _selectionAnchor = _selectionEnd = wordIndex;
                 DocumentViewport.CaptureMouse();
                 DrawTextSelection();
@@ -782,15 +831,14 @@ public partial class MainWindow : Window
             _pageText[pageIndex] is not PageTextData data ||
             wordIndex < 0 || wordIndex >= data.Words.Count) return;
 
-        var target = data.Words[wordIndex];
-        var targetCenter = target.Bottom + target.Height / 2;
-        static bool IsSameLine(TextWord word, double center, double targetHeight) =>
-            Math.Abs(word.Bottom + word.Height / 2 - center) <= Math.Max(targetHeight, word.Height) * 0.6;
-
+        var lineIndex = data.Words[wordIndex].LineIndex;
         var first = wordIndex;
-        while (first > 0 && IsSameLine(data.Words[first - 1], targetCenter, target.Height)) first--;
         var last = wordIndex;
-        while (last + 1 < data.Words.Count && IsSameLine(data.Words[last + 1], targetCenter, target.Height)) last++;
+        if (lineIndex >= 0)
+        {
+            while (first > 0 && data.Words[first - 1].LineIndex == lineIndex) first--;
+            while (last + 1 < data.Words.Count && data.Words[last + 1].LineIndex == lineIndex) last++;
+        }
         _selectionAnchor = first;
         _selectionEnd = last;
     }
@@ -798,7 +846,7 @@ public partial class MainWindow : Window
     private void DocumentViewport_MouseMove(object sender, MouseEventArgs e)
     {
         UpdateScrollBarHover(e.GetPosition(DocumentViewport).X);
-        if (_selectionPage >= 0 && e.LeftButton == MouseButtonState.Pressed &&
+        if (_isSelectingTextByWord && _selectionPage >= 0 && e.LeftButton == MouseButtonState.Pressed &&
             TryHitTextWord(e, out var pageIndex, out var wordIndex) && pageIndex == _selectionPage)
         {
             _selectionEnd = wordIndex;
@@ -840,6 +888,7 @@ public partial class MainWindow : Window
 
     private void DocumentViewport_LostMouseCapture(object sender, MouseEventArgs e)
     {
+        _isSelectingTextByWord = false;
         _documentPressStart = null;
         _windowDragOffset = null;
         Cursor = null;
@@ -854,8 +903,9 @@ public partial class MainWindow : Window
     private void UpdateScrollBarHover(double pointerX)
     {
         if (GetVerticalScrollBar() is not { } scrollBar) return;
-        var hoverThreshold = DocumentViewport.ActualWidth * 0.75;
-        scrollBar.Opacity = pointerX >= hoverThreshold || scrollBar.IsMouseCaptureWithin ? 1 : 0;
+        var hoverThreshold = DocumentViewport.ActualWidth - (2 * scrollBar.ActualWidth);
+        var isInHoverZone = scrollBar.IsVisible && pointerX >= hoverThreshold && pointerX < DocumentViewport.ActualWidth;
+        scrollBar.Opacity = isInHoverZone || scrollBar.IsMouseCaptureWithin ? 1 : 0;
     }
 
     private ScrollBar? GetVerticalScrollBar() =>
@@ -1973,6 +2023,9 @@ public sealed record WindowSettings(double Width, bool? ShowVerticalScrollBar = 
     IReadOnlyList<string>? RecentFiles = null,
     IReadOnlyDictionary<string, int>? LastPages = null, bool RememberLastPage = false,
     IReadOnlyList<string>? FavoriteFiles = null);
-public sealed record TextWord(string Text, double Left, double Bottom, double Width, double Height);
+public sealed record TextWord(string Text, double Left, double Bottom, double Width, double Height)
+{
+    internal int LineIndex { get; init; } = -1;
+}
 public sealed record PageTextData(double Width, double Height, IReadOnlyList<TextWord> Words);
 public readonly record struct ReadingAnchor(int PageIndex, double Fraction);
